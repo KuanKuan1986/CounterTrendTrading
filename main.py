@@ -3,8 +3,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import requests
 import yfinance as yf
-from binance.client import Client
 
 # 要分析的底層美股清單
 TICKERS = ['COST', 'AAPL', 'MSFT', 'GOOGL', 'META']
@@ -13,8 +13,11 @@ TICKERS = ['COST', 'AAPL', 'MSFT', 'GOOGL', 'META']
 TAIPEI_TZ = ZoneInfo("Asia/Taipei")
 NY_TZ = ZoneInfo("America/New_York")
 
-# 公開行情不需要 API Key
-binance_client = Client()
+# Binance 公開行情端點（優先使用純行情端點，避免美國雲端主機在 import 階段被 ping 擋下）
+BINANCE_TICKER_ENDPOINTS = (
+    "https://data-api.binance.vision/api/v3/ticker/24hr",
+    "https://api.binance.com/api/v3/ticker/24hr",
+)
 
 
 def get_bstock_symbol(underlying: str) -> str:
@@ -488,7 +491,7 @@ def estimate_historical_pe_band(
 
 
 def fetch_bstock_quote(underlying: str) -> dict:
-    """抓取 Binance bStock 報價、24h 成交額與時間戳記。"""
+    """抓取 Binance bStock 報價、24h 成交額與時間戳記（公開 REST 行情，不依賴啟動 ping）。"""
     symbol = get_bstock_symbol(underlying)
     quote = {
         "symbol": symbol,
@@ -497,18 +500,25 @@ def fetch_bstock_quote(underlying: str) -> dict:
         "quote_volume": None,
         "close_time_sec": None,
     }
-    try:
-        ticker = binance_client.get_ticker(symbol=symbol)
-        price = safe_float(ticker.get('lastPrice'))
-        if price is not None and price > 0:
-            quote["available"] = True
-            quote["price"] = price
-            quote["quote_volume"] = safe_float(ticker.get('quoteVolume'))
-            close_ms = safe_float(ticker.get('closeTime'))
-            if close_ms is not None:
-                quote["close_time_sec"] = close_ms / 1000.0
-    except Exception:
-        pass
+    for url in BINANCE_TICKER_ENDPOINTS:
+        try:
+            resp = requests.get(url, params={"symbol": symbol}, timeout=6)
+            if resp.status_code == 200:
+                ticker = resp.json()
+                price = safe_float(ticker.get('lastPrice'))
+                if price is not None and price > 0:
+                    quote["available"] = True
+                    quote["price"] = price
+                    quote["quote_volume"] = safe_float(ticker.get('quoteVolume'))
+                    close_ms = safe_float(ticker.get('closeTime'))
+                    if close_ms is not None:
+                        quote["close_time_sec"] = close_ms / 1000.0
+                return quote
+            # 400 代表此交易對尚未上架，無須再嘗試備援端點
+            if resp.status_code == 400:
+                return quote
+        except Exception:
+            continue
     return quote
 
 
