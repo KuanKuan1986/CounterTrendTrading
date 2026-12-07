@@ -679,8 +679,8 @@ def determine_action_guidance(
     return f"🔴 非左側買點（處於高檔、估值偏貴或動能過熱），建議耐心等待回撤{solo_drop_note}"
 
 
-def analyze_pair(underlying: str, macro: dict) -> str:
-    """分析單一底層美股 + 對應 bStock，並結合共用宏觀環境產出完整報告。"""
+def collect_pair_analysis(underlying: str, macro: dict) -> dict:
+    """分析單一底層美股 + 對應 bStock，回傳供 CLI 與 GUI 共用的結構化分析資料。"""
     missing_fields = []
 
     # ========== 1. 底層美股基本面與市場狀態 ==========
@@ -759,24 +759,18 @@ def analyze_pair(underlying: str, macro: dict) -> str:
 
     # ========== 4. bStock 報價與時間差 / 市場休市檢查 ==========
     bstock = fetch_bstock_quote(underlying)
-    spread_line = "N/A"
-    time_gap_note = ""
+    spread_diff = None
+    spread_pct = None
+    time_warnings = []
     if bstock["available"] and price_stock is not None and price_stock > 0:
-        diff = bstock["price"] - price_stock
-        diff_pct = (diff / price_stock) * 100
-        vol_str = fmt_num(bstock["quote_volume"], ",.0f", " USDT") if bstock["quote_volume"] is not None else "N/A"
-        spread_line = f"{diff:+.2f} ({diff_pct:+.2f}%) | 24h成交額: {vol_str}"
-
-        # 檢查是否處於非美股正常盤中時段，或時間差超過 15 分鐘
-        warnings = []
+        spread_diff = bstock["price"] - price_stock
+        spread_pct = (spread_diff / price_stock) * 100
         if market_state != "REGULAR":
-            warnings.append(f"美股目前狀態為 {market_state}（非正常盤中）")
+            time_warnings.append(f"美股目前狀態為 {market_state}（非正常盤中）")
         if stock_time_sec is not None and bstock["close_time_sec"] is not None:
             gap_mins = abs(bstock["close_time_sec"] - stock_time_sec) / 60.0
             if gap_mins > 15:
-                warnings.append(f"與美股正常盤收盤價時間相差 {gap_mins / 60:.1f} 小時")
-        if warnings:
-            time_gap_note = f"\n   ⚠️ 時效/流動性提示 : {'；'.join(warnings)}，價差可能包含休市與流動性折溢價，勿誤判套利。"
+                time_warnings.append(f"與美股正常盤收盤價時間相差 {gap_mins / 60:.1f} 小時")
 
     # ========== 5. 四大模組計分（總分 150 分）==========
     fund_res = score_fundamentals(
@@ -789,40 +783,92 @@ def analyze_pair(underlying: str, macro: dict) -> str:
     total_score = fund_res["subtotal"] + val_res["subtotal"] + tech_res["subtotal"] + macro_score
     guidance = determine_action_guidance(total_score, fund_res, tech_res, trends, tech, macro)
 
-    # ========== 6. 產出完整報告 ==========
+    return {
+        "underlying": underlying,
+        "missing_fields": missing_fields,
+        "price_stock": price_stock,
+        "market_state": market_state,
+        "stock_time_sec": stock_time_sec,
+        "post_time_sec": post_time_sec,
+        "close_series": close_series,
+        "forward_pe": forward_pe,
+        "trailing_pe": trailing_pe,
+        "peg_ratio": peg_ratio,
+        "roe_pct": roe_pct,
+        "debt_to_equity": debt_to_equity,
+        "rev_growth_pct": rev_growth_pct,
+        "earn_growth_pct": earn_growth_pct,
+        "free_cashflow_b": free_cashflow_b,
+        "tech": tech,
+        "trends": trends,
+        "pe_band": pe_band,
+        "bstock": bstock,
+        "spread_diff": spread_diff,
+        "spread_pct": spread_pct,
+        "time_warnings": time_warnings,
+        "fund_res": fund_res,
+        "val_res": val_res,
+        "tech_res": tech_res,
+        "macro_score": macro_score,
+        "total_score": total_score,
+        "guidance": guidance,
+    }
+
+
+def format_pair_report(data: dict, macro: dict) -> str:
+    """將結構化分析結果格式化為純文字終端報告。"""
+    underlying = data["underlying"]
+    price_stock = data["price_stock"]
+    bstock = data["bstock"]
+    close_series = data["close_series"]
+    tech = data["tech"]
+    trends = data["trends"]
+    pe_band = data["pe_band"]
+    fund_res = data["fund_res"]
+    val_res = data["val_res"]
+    tech_res = data["tech_res"]
+
+    spread_line = "N/A"
+    time_gap_note = ""
+    if bstock["available"] and data["spread_diff"] is not None:
+        vol_str = fmt_num(bstock["quote_volume"], ",.0f", " USDT") if bstock["quote_volume"] is not None else "N/A"
+        spread_line = f"{data['spread_diff']:+.2f} ({data['spread_pct']:+.2f}%) | 24h成交額: {vol_str}"
+        if data["time_warnings"]:
+            time_gap_note = f"\n   ⚠️ 時效/流動性提示 : {'；'.join(data['time_warnings'])}，價差可能包含休市與流動性折溢價，勿誤判套利。"
+
     last_bar_str = close_series.index[-1].strftime('%Y-%m-%d') if not close_series.empty else "N/A"
     bstock_price_str = (
         f"${bstock['price']:.2f}  (Binance {bstock['symbol']} | 更新: {format_epoch(bstock['close_time_sec'])})"
         if bstock["available"]
         else f"目前無此代幣或尚未上架 ({bstock['symbol']})"
     )
-    post_note = f" | 盤後更新: {format_epoch(post_time_sec)}" if post_time_sec else ""
+    post_note = f" | 盤後更新: {format_epoch(data['post_time_sec'])}" if data["post_time_sec"] else ""
     pe_range_str = (
         f"近{pe_band['pe_years']}年區間 {fmt_num(pe_band['pe_min'], '.1f')}~{fmt_num(pe_band['pe_max'], '.1f')} "
         f"(中位數 {fmt_num(pe_band['pe_median'], '.1f')} | 目前分位 {fmt_num(pe_band['pe_percentile'], '.0f', '%')})"
         if pe_band["pe_percentile"] is not None
         else "N/A (歷史 EPS 資料不足)"
     )
-    missing_summary = ", ".join(missing_fields) if missing_fields else "無（所有欄位皆成功取得）"
+    missing_summary = ", ".join(data["missing_fields"]) if data["missing_fields"] else "無（所有欄位皆成功取得）"
 
-    report = f"""
+    return f"""
 ===============================================================================================
 【{underlying}】長週期左側交易 + bStock 整合分析
 ===============================================================================================
 【價格與時效比較】
-   美股現價          : {fmt_num(price_stock, '.2f', '') if price_stock is None else f'${price_stock:.2f}'}  (yfinance | 狀態: {market_state} | 最後日K: {last_bar_str})
-   美股正常盤時間    : {format_epoch(stock_time_sec)}{post_note}
+   美股現價          : {fmt_num(price_stock, '.2f', '') if price_stock is None else f'${price_stock:.2f}'}  (yfinance | 狀態: {data['market_state']} | 最後日K: {last_bar_str})
+   美股正常盤時間    : {format_epoch(data['stock_time_sec'])}{post_note}
    bStock 現價       : {bstock_price_str}
    價差 (bStock-美股): {spread_line}{time_gap_note}
 
 【A. 基本面品質與價值陷阱檢驗】（{fund_res['subtotal']}/50 分）
-   TTM FCF / 多年穩定度  : {fmt_num(free_cashflow_b, '.2f', 'B')} | 多年FCF均值: {fmt_num(trends['fcf_avg_b'], '.2f', 'B')} ({trends['fcf_positive_years']}/{trends['fcf_years']} 年為正, {trends['fcf_trend']}) -> {fund_res['fcf_score']}/20
-   成長性 (多年度與單期) : {trends['rev_years']}年營收CAGR {fmt_num(trends['rev_cagr_pct'], '+.1f', '%')} | 近期營收YoY {fmt_num(rev_growth_pct, '+.1f', '%')} | 獲利YoY {fmt_num(earn_growth_pct, '+.1f', '%')} -> {fund_res['growth_score']}/15
-   財務安全 (D/E與ROE)   : 負債權益比 {fmt_num(debt_to_equity, '.1f', '%')} | ROE {fmt_num(roe_pct, '.1f', '%')} -> {fund_res['safety_score']}/15
+   TTM FCF / 多年穩定度  : {fmt_num(data['free_cashflow_b'], '.2f', 'B')} | 多年FCF均值: {fmt_num(trends['fcf_avg_b'], '.2f', 'B')} ({trends['fcf_positive_years']}/{trends['fcf_years']} 年為正, {trends['fcf_trend']}) -> {fund_res['fcf_score']}/20
+   成長性 (多年度與單期) : {trends['rev_years']}年營收CAGR {fmt_num(trends['rev_cagr_pct'], '+.1f', '%')} | 近期營收YoY {fmt_num(data['rev_growth_pct'], '+.1f', '%')} | 獲利YoY {fmt_num(data['earn_growth_pct'], '+.1f', '%')} -> {fund_res['growth_score']}/15
+   財務安全 (D/E與ROE)   : 負債權益比 {fmt_num(data['debt_to_equity'], '.1f', '%')} | ROE {fmt_num(data['roe_pct'], '.1f', '%')} -> {fund_res['safety_score']}/15
    價值陷阱檢查          : {'⚠️ ' + '、'.join(trends['value_trap_reasons']) + f" (扣 {abs(fund_res['trap_penalty'])} 分)" if trends['value_trap_reasons'] else '通過（無明顯價值陷阱訊號）'}
 
 【B. 估值安全邊際】（{val_res['subtotal']}/20 分）
-   Forward / Trailing PE : Forward PE {fmt_num(forward_pe, '.2f')} | Trailing PE {fmt_num(trailing_pe, '.2f')} | PEG {fmt_num(peg_ratio, '.2f')} -> {val_res['fpe_pts']}/10
+   Forward / Trailing PE : Forward PE {fmt_num(data['forward_pe'], '.2f')} | Trailing PE {fmt_num(data['trailing_pe'], '.2f')} | PEG {fmt_num(data['peg_ratio'], '.2f')} -> {val_res['fpe_pts']}/10
    歷史估值水位          : {pe_range_str} -> {val_res['hist_pts']}/10
 
 【C. 技術面下修與接刀防呆】（{tech_res['subtotal']}/60 分）
@@ -831,14 +877,19 @@ def analyze_pair(underlying: str, macro: dict) -> str:
    200MA 斜率防呆        : 20日斜率 {fmt_num(tech['ma200_slope_20d'], '+.2f', '%')} (60日 {fmt_num(tech['ma200_slope_60d'], '+.2f', '%')}) [{tech['ma200_trend']}] -> {tech_res['ma_score']}/20{' (⚠️ 已觸發接刀分數上限保護)' if tech_res['falling_knife_warning'] else ''}
    RSI (14) 超賣         : {fmt_num(tech['rsi'], '.1f')} -> {tech_res['rsi_score']}/15
 
-【D. 宏觀長週期共振】（{macro_score}/20 分，共用全市場指標）
+【D. 宏觀長週期共振】（{data['macro_score']}/20 分，共用全市場指標）
    大盤與恐慌 {macro['macro_systemic_score']}/10 + 利率與美元流動性 {macro['macro_liquidity_score']}/10
 
-【總綜合分數】: {total_score} / 150 分
-【操作建議】  : {guidance}
+【總綜合分數】: {data['total_score']} / 150 分
+【操作建議】  : {data['guidance']}
 【資料缺失標記】: {missing_summary}
 """
-    return report
+
+
+def analyze_pair(underlying: str, macro: dict) -> str:
+    """分析單一底層美股 + 對應 bStock，並結合共用宏觀環境產出完整報告。"""
+    data = collect_pair_analysis(underlying, macro)
+    return format_pair_report(data, macro)
 
 
 def main():
